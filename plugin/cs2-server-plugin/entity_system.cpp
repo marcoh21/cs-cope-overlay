@@ -1,5 +1,6 @@
 #include "entity_system.h"
 
+#include "engine2/igameresourceservice.h"
 #include "entity2/concreteentitylist.h"
 #include "entity2/entityidentity.h"
 #include "interfaces/interfaces.h"
@@ -35,9 +36,11 @@ constexpr int IDENTITY_STRIDE_PROBE_COUNT = 64;
 constexpr int IDENTITY_STRIDE_PROBE_MATCHES = 3;
 
 static bool hasLoggedResourceServiceFailure = false;
+static bool hasLoggedServerResourceServiceFailure = false;
 static int identityStride = 0;
 static void* gameResourceService = NULL;
-// Offset of the entity system in the game resource service, -1 until it has been found.
+static void* gameResourceServiceServer = NULL;
+// Offset of the client entity system in the game resource service, -1 until it has been found.
 static int entitySystemOffset = -1;
 
 static uint8_t* GetEntityChunk(uint8_t* entitySystem, int index) {
@@ -105,7 +108,38 @@ static uint8_t* ReadEntitySystem(int offset) {
     return IsReadableMemory(member, sizeof(void*)) ? *(uint8_t**)member : NULL;
 }
 
+static uint8_t* GetServerEntitySystem() {
+    if (gameResourceServiceServer == NULL) {
+        gameResourceServiceServer = FindInterface(ENGINE_LIB_NAME, GAMERESOURCESERVICESERVER_INTERFACE_VERSION, factory);
+        if (gameResourceServiceServer == NULL) {
+            if (!hasLoggedServerResourceServiceFailure) {
+                hasLoggedServerResourceServiceFailure = true;
+                Log("Entity system: %s not found", GAMERESOURCESERVICESERVER_INTERFACE_VERSION);
+            }
+            return NULL;
+        }
+    }
+
+    // Live practice sessions use the server entity system. The SDK exposes it through the server resource service's
+    // entity-resource manifest handler (the same relationship used by GameEntitySystem() in s2sdk).
+    auto* service = (CGameResourceService*)gameResourceServiceServer;
+    auto* entitySystem = static_cast<CEntitySystem*>(service->m_pEntityResourceManifestHandler);
+    if (entitySystem == NULL) {
+        return NULL;
+    }
+
+    uint8_t* candidate = (uint8_t*)entitySystem;
+    return IsEntitySystem(candidate) ? candidate : NULL;
+}
+
 uint8_t* GetEntitySystem() {
+    // Demos populate the client entity system; live games populate the server entity system. The client-side service
+    // can remain empty during a local practice session, so don't scan it while no demo is playing.
+    auto engine = GetEngine();
+    if (engine != NULL && !engine->IsPlayingDemo()) {
+        return GetServerEntitySystem();
+    }
+
     if (gameResourceService == NULL) {
         gameResourceService = FindInterface(ENGINE_LIB_NAME, GAMERESOURCESERVICECLIENT_INTERFACE_VERSION, factory);
         if (gameResourceService == NULL) {

@@ -48,6 +48,9 @@
 static HudFrameReading snapshot;
 static HudVelocityTracker velocityTracker;
 static bool wasPlayingDemo = false;
+static bool wasPlayingLiveGame = false;
+static bool isPlayingLiveGame = false;
+static CachedConVar svLanConVar = {"sv_lan"};
 static bool hasCheckedDefaultVisibility = false;
 static int lastFrameTick = -1;
 static HudPauseTick pauseTick;
@@ -280,7 +283,8 @@ static void ApplyWeapon(const HudPawnReading& reading) {
 
 static bool UpdateSpectated(uint8_t* entitySystem, int tick) {
     SpectatedPlayer spectated;
-    if (!GetSpectatedPlayer(&spectated)) {
+    bool hasPlayer = isPlayingDemo ? GetSpectatedPlayer(&spectated) : GetLocalPlayer(&spectated);
+    if (!hasPlayer) {
         return false;
     }
 
@@ -288,6 +292,15 @@ static bool UpdateSpectated(uint8_t* entitySystem, int tick) {
     HudPawnReading reading;
     if (controller == NULL || !HudReadPawn(entitySystem, controller, &reading)) {
         return false;
+    }
+
+    // Live games don't have a demo clock. The local pawn's simulation time is the tick source.
+    if (!isPlayingDemo) {
+        if (!HudIsSimulationTimeSet(reading.hasSimulationTime, reading.simulationTime)) {
+            return false;
+        }
+        tick = HudSimulationTick(reading.simulationTime, tickInterval);
+        snapshot.tick = tick;
     }
 
     snapshot.steamId = spectated.steamId;
@@ -331,9 +344,14 @@ static bool UpdateSpectated(uint8_t* entitySystem, int tick) {
     ApplyWeapon(reading);
 
     int playerSlot = spectated.controllerEntityIndex - 1;
-    if (!HudReadShownTick(entitySystem, reading.pawnIndex, reading, tickInterval, &shownTick,
-                          &snapshot.isKeysTickOwn)) {
-        shownTick = -1;
+    if (isPlayingDemo) {
+        if (!HudReadShownTick(entitySystem, reading.pawnIndex, reading, tickInterval, &shownTick,
+                              &snapshot.isKeysTickOwn)) {
+            shownTick = -1;
+        }
+    } else {
+        shownTick = tick;
+        snapshot.isKeysTickOwn = true;
     }
     snapshot.keysTick = shownTick;
     snapshot.networkTick = lastNetworkOtherTick;
@@ -1162,18 +1180,11 @@ static int TicksBeforeReading(const HudStateHistory& states, float lastShotTime,
     return newest->tick - shotTick;
 }
 
-static void CountShots(uint8_t* entitySystem, CEntityHandle weaponHandle) {
-    auto engine = GetEngine();
-    auto demo = engine != NULL ? engine->GetDemoPlayer() : NULL;
-    if (demo == NULL) {
-        shotDetector.Reset();
-        queuedShots.clear();
-        return;
-    }
+static void CountShots(uint8_t* entitySystem, CEntityHandle weaponHandle, int tick) {
     float lastShotTime = -1.f;
     uint32_t firedWeapon = 0;
     ShotPlacement placement;
-    int shots = CountPawnShots(shotDetector, entitySystem, demo->GetDemoTick(), snapshot.pawnIndex, weaponHandle,
+    int shots = CountPawnShots(shotDetector, entitySystem, tick, snapshot.pawnIndex, weaponHandle,
                                &firedWeapon, &lastShotTime, &placement);
 
     const HudStateSample* newest = spectatedStates.Newest();
@@ -1269,15 +1280,7 @@ static void TakeQueuedShots() {
     }
 }
 
-static void CountOtherPlayersShots(uint8_t* entitySystem, int newestOtherTick) {
-    auto engine = GetEngine();
-    auto demo = engine != NULL ? engine->GetDemoPlayer() : NULL;
-    if (demo == NULL) {
-        return;
-    }
-    int tick = demo->GetDemoTick();
-    bool isSkipping = demo->IsSkipping();
-
+static void CountOtherPlayersShots(uint8_t* entitySystem, int tick, int newestOtherTick, bool isSkipping) {
     PlayerController controllers[maxPlayerSlots];
     int count = ListPlayerControllers(controllers, maxPlayerSlots);
     for (int i = 0; i < count; i++) {
@@ -1462,8 +1465,9 @@ static void RecordOtherPlayersShots(uint8_t* entitySystem, int tick) {
     }
     otherShotsFrameTick = tick;
     // A player's state can come a tick behind the others'.
-    int frameShownTick = -1;
-    if (!HudReadShownTick(entitySystem, snapshot.pawnIndex, HudPawnReading(), tickInterval, &frameShownTick)) {
+    int frameShownTick = tick;
+    if (isPlayingDemo &&
+        !HudReadShownTick(entitySystem, snapshot.pawnIndex, HudPawnReading(), tickInterval, &frameShownTick)) {
         frameShownTick = -1;
     }
     for (PendingOtherShot& pending : pendingOtherShots) {
@@ -1482,7 +1486,10 @@ static void RecordOtherPlayersShots(uint8_t* entitySystem, int tick) {
     pendingOtherShots.clear();
 }
 
-static bool IsDemoSkipping() {
+static bool IsHudSkipping() {
+    if (!isPlayingDemo) {
+        return false;
+    }
     auto engine = GetEngine();
     auto demo = engine != NULL ? engine->GetDemoPlayer() : NULL;
     return demo == NULL || demo->IsSkipping();
@@ -1604,7 +1611,7 @@ static void RecordOnlyShots(uint8_t* entitySystem, int newestTick, bool isSkippi
 static double networkUpdateMicroseconds = 0.0;
 
 static void UpdateOnNetwork() {
-    if (!isPlayingDemo) {
+    if (!isPlayingDemo && !isPlayingLiveGame) {
         return;
     }
     uint8_t* entitySystem = GetEntitySystem();
@@ -1613,14 +1620,37 @@ static void UpdateOnNetwork() {
     }
     networkUpdates++;
     int newestOtherTick = -1;
-    if (!HudReadShownTick(entitySystem, snapshot.pawnIndex, HudPawnReading(), tickInterval, &newestOtherTick)) {
-        newestOtherTick = -1;
+    if (isPlayingDemo) {
+        if (!HudReadShownTick(entitySystem, snapshot.pawnIndex, HudPawnReading(), tickInterval, &newestOtherTick)) {
+            newestOtherTick = -1;
+        }
+    } else {
+        CEntityIdentity* localPawn = snapshot.pawnIndex > 0 ? GetEntityIdentity(entitySystem, snapshot.pawnIndex) : NULL;
+        float simulationTime = 0.f;
+        if (localPawn != NULL &&
+            HudReadField(localPawn->m_pInstance, FIELD_HUD_SIMULATION_TIME, &simulationTime) &&
+            HudIsSimulationTimeSet(true, simulationTime)) {
+            newestOtherTick = HudSimulationTick(simulationTime, tickInterval);
+        }
+        if (newestOtherTick < 0) {
+            newestOtherTick = snapshot.tick;
+        }
     }
     lastNetworkOtherTick = newestOtherTick;
     if (newestOtherTick >= 0) {
         readTicks.Note(newestOtherTick);
     }
-    CountOtherPlayersShots(entitySystem, newestOtherTick);
+
+    bool isSkipping = IsHudSkipping();
+    int tick = newestOtherTick;
+    if (isPlayingDemo) {
+        auto engine = GetEngine();
+        auto demo = engine != NULL ? engine->GetDemoPlayer() : NULL;
+        if (demo != NULL) {
+            tick = demo->GetDemoTick();
+        }
+    }
+    CountOtherPlayersShots(entitySystem, tick, newestOtherTick, isSkipping);
     if (newestOtherTick >= 0) {
         if (lastStateTick >= 0 && newestOtherTick >= lastStateTick) {
             int step = newestOtherTick - lastStateTick;
@@ -1629,7 +1659,7 @@ static void UpdateOnNetwork() {
         lastStateTick = newestOtherTick;
     }
     if (snapshot.pawnIndex <= 0) {
-        RecordOnlyShots(entitySystem, newestOtherTick, IsDemoSkipping());
+        RecordOnlyShots(entitySystem, newestOtherTick, isSkipping);
         return;
     }
     CEntityIdentity* pawnIdentity = GetEntityIdentity(entitySystem, snapshot.pawnIndex);
@@ -1644,14 +1674,17 @@ static void UpdateOnNetwork() {
             spectatedStatePawnIndex = snapshot.pawnIndex;
         }
         spectatedStates.Push(HudReadStateSample(entitySystem, pawn, handle, tickInterval, isNetworkedVelocityTrusted));
-        CountShots(entitySystem, handle);
+        if (!isPlayingDemo && HudSpectatedNewestTick() >= 0) {
+            tick = HudSpectatedNewestTick();
+        }
+        CountShots(entitySystem, handle, tick);
     } else {
         spectatedStates.Clear();
         queuedShots.clear();
         shotDetector.Reset();
     }
 
-    RecordOnlyShots(entitySystem, newestOtherTick >= 0 ? newestOtherTick : HudSpectatedNewestTick(), IsDemoSkipping());
+    RecordOnlyShots(entitySystem, newestOtherTick >= 0 ? newestOtherTick : HudSpectatedNewestTick(), isSkipping);
 }
 
 static HudDrawnRow drawnStart;
@@ -1683,15 +1716,16 @@ static void NoteDrawnStart() {
 }
 
 void HudOnRenderStart() {
-    if (!isPlayingDemo || drawnStart.frame == 0 || !HudCsvIsDrawnLogOn()) {
+    if ((!isPlayingDemo && !isPlayingLiveGame) || drawnStart.frame == 0 || !HudCsvIsDrawnLogOn()) {
         return;
     }
-    SpectatedPlayer spectated;
+    SpectatedPlayer player;
+    bool hasPlayer = isPlayingDemo ? GetSpectatedPlayer(&player) : GetLocalPlayer(&player);
     uint8_t* entitySystem = GetEntitySystem();
-    if (entitySystem == NULL || !GetSpectatedPlayer(&spectated) || spectated.steamId != drawnStart.steamId) {
+    if (entitySystem == NULL || !hasPlayer || player.steamId != drawnStart.steamId) {
         return;
     }
-    CEntityIdentity* controller = FindPlayerController(spectated.controllerEntityIndex, spectated.steamId);
+    CEntityIdentity* controller = FindPlayerController(player.controllerEntityIndex, player.steamId);
     HudDrawnRow row = drawnStart;
     if (controller == NULL || !HudReadDrawn(entitySystem, controller, &row)) {
         return;
@@ -1699,11 +1733,70 @@ void HudOnRenderStart() {
     HudPawnReading own;
     own.hasSimulationTime = row.hasSimulationTime;
     own.simulationTime = row.simulationTime;
-    if (!HudReadShownTick(entitySystem, row.pawnIndex, own, tickInterval, &row.shownTick)) {
-        row.shownTick = -1;
+    if (isPlayingDemo) {
+        if (!HudReadShownTick(entitySystem, row.pawnIndex, own, tickInterval, &row.shownTick)) {
+            row.shownTick = -1;
+        }
+    } else {
+        row.shownTick = HudIsSimulationTimeSet(row.hasSimulationTime, row.simulationTime)
+                            ? HudSimulationTick(row.simulationTime, tickInterval)
+                            : -1;
     }
-    row.commandTick = HudKeysLatestTick(spectated.controllerEntityIndex - 1);
+    row.commandTick = HudKeysLatestTick(player.controllerEntityIndex - 1);
     HudCsvWriteDrawnRow(row);
+}
+
+static void ResetHudSession() {
+    HudClearCapture();
+    hitDetector.Reset();
+    shotDetector.Reset();
+    pendingShots = 0;
+    pendingShotTime = -1.f;
+    pendingShotSimulationTime = -1.f;
+    ForgetShotsInFlight();
+    velocityTracker.Reset();
+    firstShotTally.Clear();
+    for (OtherPlayer& other : otherPlayers) {
+        other = OtherPlayer();
+    }
+    otherClockDead.assign(otherClockDead.size(), false);
+    fireBullets.Clear();
+    for (HudGameTicks& ticks : gameTicks) {
+        ticks.Clear();
+    }
+    hasLoggedFireBullets = false;
+    loggedRecordOnly = 0;
+    lastTickLimitTick = -1;
+    otherShotsFrameTick = -1;
+    HudGameReadOnDemoStop();
+    isNetworkedVelocityTrusted = false;
+    if (retention != NULL) {
+        retention->Clear();
+    }
+    historyAlignment = HudAlignment();
+    historyAlignmentTick = -1;
+    hasLoggedAlignmentFailure = false;
+    HudReviewOnDemoStop();
+    HudRestoreSpectatingConVars();
+    HudKeysReset();
+    playerClock.Reset();
+    fileFollower.Clear();
+    HudCsvOnDemoStopped();
+    lastFrameTick = -1;
+    pauseTick.Reset();
+    resumeSpeed.Reset();
+    wasPausedLastFrame = false;
+    hasLoggedPauseStepBack = false;
+    wasPlayingDemo = false;
+    wasPlayingLiveGame = false;
+    snapshot = HudFrameReading();
+}
+
+static bool IsOfflineLiveGame(ISource2EngineToClient* engine) {
+    // Listen servers normally use sv_lan=1. Internet/matchmaking servers use sv_lan=0.
+    bool isLanOnly = false;
+    return engine != NULL && engine->IsInGame() && engine->IsConnected() &&
+           ReadConVarBool(svLanConVar, &isLanOnly) && isLanOnly;
 }
 
 static void UpdateHud() {
@@ -1712,43 +1805,18 @@ static void UpdateHud() {
     HudCsvOnFrameStart();
     ShowPanelUnlessHidden();
 
-    if (!isPlayingDemo) {
+    auto engine = GetEngine();
+    isPlayingLiveGame = !isPlayingDemo && IsOfflineLiveGame(engine);
+    if (!isPlayingDemo && !isPlayingLiveGame) {
+        if (wasPlayingDemo || wasPlayingLiveGame) {
+            ResetHudSession();
+        }
+        wasPlayingDemo = false;
+        wasPlayingLiveGame = false;
         HudClearCapture();
         hitDetector.Reset();
         shotDetector.Reset();
         pendingShots = 0;
-        if (wasPlayingDemo) {
-            ForgetShotsInFlight();
-            velocityTracker.Reset();
-            firstShotTally.Clear();
-            for (OtherPlayer& other : otherPlayers) {
-                other = OtherPlayer();
-            }
-            otherClockDead.assign(otherClockDead.size(), false);
-            fireBullets.Clear();
-            for (HudGameTicks& ticks : gameTicks) {
-                ticks.Clear();
-            }
-            hasLoggedFireBullets = false;
-            loggedRecordOnly = 0;
-            lastTickLimitTick = -1;
-            otherShotsFrameTick = -1;
-            HudGameReadOnDemoStop();
-            isNetworkedVelocityTrusted = false;
-            if (retention != NULL) {
-                retention->Clear();
-            }
-            historyAlignment = HudAlignment();
-            historyAlignmentTick = -1;
-            hasLoggedAlignmentFailure = false;
-            HudReviewOnDemoStop();
-            HudRestoreSpectatingConVars();
-            HudKeysReset();
-            playerClock.Reset();
-            fileFollower.Clear();
-            HudCsvOnDemoStopped();
-        }
-        wasPlayingDemo = false;
         lastFrameTick = -1;
         pauseTick.Reset();
         resumeSpeed.Reset();
@@ -1759,41 +1827,64 @@ static void UpdateHud() {
         return;
     }
 
-    auto engine = GetEngine();
-    auto demo = engine != NULL ? engine->GetDemoPlayer() : NULL;
-    if (demo == NULL) {
-        snapshot.isValid = false;
-        PublishPanel(-1);
-        return;
-    }
-
-    if (!wasPlayingDemo) {
-        wasPlayingDemo = true;
-        float demoTickInterval = demo->TicksToTime(1);
-        if (demoTickInterval > 0.f && demoTickInterval < 0.1f) {
-            tickInterval = demoTickInterval;
-            velocityTracker.SetTickInterval(tickInterval);
+    int tick = -1;
+    if (isPlayingDemo) {
+        if (wasPlayingLiveGame) {
+            ResetHudSession();
         }
-        Log("HUD: demo started, tick interval %.5f s, %d ticks", demoTickInterval, demo->GetTotalDemoTicks());
-        HudRunDevCommands();
-        HudStartFollow();
-        HudSetSpectatingConVars();
+        auto demo = engine != NULL ? engine->GetDemoPlayer() : NULL;
+        if (demo == NULL) {
+            snapshot.isValid = false;
+            PublishPanel(-1);
+            return;
+        }
+
+        if (!wasPlayingDemo) {
+            wasPlayingDemo = true;
+            float demoTickInterval = demo->TicksToTime(1);
+            if (demoTickInterval > 0.f && demoTickInterval < 0.1f) {
+                tickInterval = demoTickInterval;
+                velocityTracker.SetTickInterval(tickInterval);
+            }
+            Log("HUD: demo started, tick interval %.5f s, %d ticks", demoTickInterval, demo->GetTotalDemoTicks());
+            HudRunDevCommands();
+            HudStartFollow();
+            HudSetSpectatingConVars();
+        }
+
+        snapshot.isPaused = demo->IsPlaybackPaused();
+        snapshot.timeScale = demo->GetPlaybackTimeScale();
+        snapshot.isSkipping = demo->IsSkipping();
+        if (KeepSlowMotionOnResume(engine)) {
+            snapshot.timeScale = demo->GetPlaybackTimeScale();
+        }
+        int readTick = demo->GetDemoTick();
+        tick = pauseTick.Update(readTick, snapshot.isPaused, snapshot.isSkipping);
+        LogPauseChanges(readTick, tick);
+        HandleSeek(tick);
+        snapshot.tick = tick;
+        wasPlayingLiveGame = false;
+    } else {
+        if (wasPlayingDemo) {
+            ResetHudSession();
+        }
+        if (!wasPlayingLiveGame) {
+            wasPlayingLiveGame = true;
+            tickInterval = kHudDefaultTickInterval;
+            velocityTracker.SetTickInterval(tickInterval);
+            Log("HUD: offline live game started, tick interval %.5f s", tickInterval);
+        }
+        snapshot.isPaused = false;
+        snapshot.timeScale = 1.f;
+        snapshot.isSkipping = false;
+        snapshot.tick = -1;
     }
 
-    snapshot.isPaused = demo->IsPlaybackPaused();
-    snapshot.timeScale = demo->GetPlaybackTimeScale();
-    snapshot.isSkipping = demo->IsSkipping();
-    if (KeepSlowMotionOnResume(engine)) {
-        snapshot.timeScale = demo->GetPlaybackTimeScale();
-    }
-    int readTick = demo->GetDemoTick();
-    int tick = pauseTick.Update(readTick, snapshot.isPaused, snapshot.isSkipping);
-    LogPauseChanges(readTick, tick);
-    HandleSeek(tick);
-    snapshot.tick = tick;
     double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     frameNowSeconds = now;
-    tickClock.Update(tick, snapshot.isPaused, snapshot.isSkipping ? 1.f : snapshot.timeScale, now, tickInterval);
+    if (isPlayingDemo) {
+        tickClock.Update(tick, snapshot.isPaused, snapshot.isSkipping ? 1.f : snapshot.timeScale, now, tickInterval);
+    }
 
     uint8_t* entitySystem = NULL;
     bool hasSchema = false;
@@ -1809,23 +1900,39 @@ static void UpdateHud() {
         }
         snapshot.isValid = false;
         velocityTracker.Reset();
-        PublishPanel(tick);
+        PublishPanel(isPlayingDemo ? tick : -1);
         return;
     }
     HudReadFieldStatus();
     gameRound = HudReadRound(entitySystem);
-    if (snapshot.isSkipping) {
-        firstShotTally.Break();
-        pendingOtherShots.clear();
-    } else {
-        firstShotTally.Watch(tick, gameRound.number, gameRound.isFreezePeriod);
-        RecordOtherPlayersShots(entitySystem, tick);
+
+    if (isPlayingDemo) {
+        if (snapshot.isSkipping) {
+            firstShotTally.Break();
+            pendingOtherShots.clear();
+        } else {
+            firstShotTally.Watch(tick, gameRound.number, gameRound.isFreezePeriod);
+            RecordOtherPlayersShots(entitySystem, tick);
+        }
     }
 
     {
         SectionTimer timer{SectionSpectated};
         snapshot.isValid = UpdateSpectated(entitySystem, tick);
     }
+    if (!isPlayingDemo) {
+        if (snapshot.isValid) {
+            tick = snapshot.tick;
+            tickClock.Update(tick, false, 1.f, now, tickInterval);
+            firstShotTally.Watch(tick, gameRound.number, gameRound.isFreezePeriod);
+            RecordOtherPlayersShots(entitySystem, tick);
+        } else {
+            tick = -1;
+            firstShotTally.Break();
+            pendingOtherShots.clear();
+        }
+    }
+
     NoteDrawnStart();
     NotePlayerClock();
     if (snapshot.isValid && snapshot.velocity.source == HudSpeedSource::Networked) {
@@ -1834,11 +1941,12 @@ static void UpdateHud() {
     if (!snapshot.isValid) {
         velocityTracker.Reset();
     }
-    HudUpdateFollow(ReviewFrame());
+    if (isPlayingDemo) {
+        HudUpdateFollow(ReviewFrame());
+    }
     steadyLead.Update(snapshot.isSkipping, snapshot.timeScale, tick,
                       snapshot.isValid && shownTick != -1 && !snapshot.isPaused && IsShownTickFromSnapshots(),
                       shownTick - tick);
-    // By the tick on screen: under TrueView the network readings jump ahead all the time.
     constexpr int kMaxGapTicks = 64;
     if (snapshot.isValid && shownTick != -1) {
         if (lastGapShownTick != -1 && shownTick - lastGapShownTick > 1 &&
@@ -1876,8 +1984,10 @@ static void UpdateHud() {
 
     {
         SectionTimer timer{SectionPublish};
-        UpdateHistoryFile(tick);
-        HudUpdateReview(ReviewFrame(), panelFrame);
+        if (isPlayingDemo) {
+            UpdateHistoryFile(tick);
+            HudUpdateReview(ReviewFrame(), panelFrame);
+        }
         PublishPanel(tick);
     }
     SectionTimer timer{SectionLogs};
@@ -1885,7 +1995,6 @@ static void UpdateHud() {
     HudCsvWriteFrameRow(snapshot);
     ProbeAllPlayers(entitySystem, tick);
 }
-
 const HudFrameReading& GetHudFrameReading() { return snapshot; }
 
 static double updateTotalMicroseconds = 0.0;
@@ -1899,7 +2008,7 @@ void HudOnFrameStart() {
     UpdateHud();
     auto end = std::chrono::steady_clock::now();
 
-    if (!isPlayingDemo) {
+    if (!isPlayingDemo && !isPlayingLiveGame) {
         return;
     }
     double microseconds = std::chrono::duration<double, std::micro>(end - start).count();

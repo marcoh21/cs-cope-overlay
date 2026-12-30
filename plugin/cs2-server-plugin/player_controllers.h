@@ -31,6 +31,8 @@ struct PawnPosition {
 };
 
 bool GetSpectatedPlayer(SpectatedPlayer* spectated);
+// Resolves the local player's controller, not the current observer target.
+bool GetLocalPlayer(SpectatedPlayer* player);
 // Resolves the player the local player spectates, every few frames.
 void RefreshSpectatedPlayer();
 // Forgets the spectated player so the next frame resolves it again.

@@ -206,6 +206,28 @@ bool GetSpectatedPlayer(SpectatedPlayer* spectated) {
     return isSpectatingSomeone;
 }
 
+bool GetLocalPlayer(SpectatedPlayer* player) {
+    uint8_t* entitySystem = GetEntitySystem();
+    if (player == NULL || entitySystem == NULL || !ResolveSchemaFields()) {
+        return false;
+    }
+
+    for (int index = 1; index <= maxPlayerSlots; index++) {
+        CEntityIdentity* identity = GetEntityIdentity(entitySystem, index);
+        if (identity == NULL || !IsPlayerController(identity, index) ||
+            !ReadBool(identity, FIELD_IS_LOCAL_PLAYER_CONTROLLER)) {
+            continue;
+        }
+
+        player->steamId = ReadSteamId(identity);
+        player->controllerEntityIndex = identity->GetEntityIndex().Get();
+        ReadPlayerName(identity, player->name, sizeof(player->name));
+        return true;
+    }
+
+    return false;
+}
+
 void ResetSpectatedPlayer() {
     framesSinceSpectatedPlayerRefresh = SPECTATED_PLAYER_REFRESH_FRAMES;
     isSpectatingSomeone = false;
